@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import logging
 from os import cpu_count
 from time import time
 from typing import Union, List, Tuple, Optional
@@ -25,10 +26,12 @@ from nnInteractive.utils.os_shennanigans import is_linux_kernel_6_11
 from nnInteractive.utils.rounding import round_to_nearest_odd
 
 
+logger = logging.getLogger(__name__)
+
 class nnInteractiveInferenceSession():
     def __init__(self,
                  device: torch.device = torch.device('cuda'),
-                 use_torch_compile: bool = False,
+                 use_torch_compile: bool = True,
                  verbose: bool = False,
                  torch_n_threads: int = 8,
                  do_autozoom: bool = True,
@@ -38,11 +41,11 @@ class nnInteractiveInferenceSession():
         Only intended to work with nnInteractiveTrainerV2 and its derivatives
         """
         # set as part of initialization
-        assert use_torch_compile is False, ('This implementation places the preprocessed image and the interactions '
-                                            'into pinned memory for speed reasons. This is incompatible with '
-                                            'torch.compile because of inconsistent strides in the memory layout. '
-                                            'Note to self: .contiguous() on GPU could be a solution. Unclear whether '
-                                            'that will yield a benefit though.')
+        # assert use_torch_compile is False, ('This implementation places the preprocessed image and the interactions '
+        #                                     'into pinned memory for speed reasons. This is incompatible with '
+        #                                     'torch.compile because of inconsistent strides in the memory layout. '
+        #                                     'Note to self: .contiguous() on GPU could be a solution. Unclear whether '
+        #                                     'that will yield a benefit though.')
         self.network = None
         self.label_manager = None
         self.dataset_json = None
@@ -210,7 +213,7 @@ class nnInteractiveInferenceSession():
         transformed_bbox_coordinates = [[i, j] for i, j in zip(lbs_transformed, ubs_transformed)]
 
         if self.verbose:
-            print(f'Added bounding box coordinates.\n'
+            logger.info(f'Added bounding box coordinates.\n'
                   f'Raw: {bbox_coords}\n'
                   f'Transformed: {transformed_bbox_coordinates}\n'
                   f"Crop Bbox: {self.preprocessed_props['bbox_used_for_cropping']}")
@@ -235,7 +238,7 @@ class nnInteractiveInferenceSession():
             transformed_bbox_coordinates[dim] = [transformed_start, transformed_end]
 
         if self.verbose:
-            print(f'Bbox coordinates after clip to image boundaries and preventing dim collapse:\n'
+            logger.info(f'Bbox coordinates after clip to image boundaries and preventing dim collapse:\n'
                   f'Bbox: {transformed_bbox_coordinates}\n'
                   f'Internal image shape: {self.preprocessed_image.shape}')
 
@@ -364,22 +367,24 @@ class nnInteractiveInferenceSession():
         assert self.pad_mode_data == 'constant', 'pad modes other than constant are not implemented here'
         assert len(self.new_interaction_centers) == len(self.new_interaction_zoom_out_factors)
         if len(self.new_interaction_centers) == 0:
-            print('No patch queued for prediction. Nothing to do.')
+            logger.info('No patch queued for prediction. Nothing to do.')
             return
 
         if len(self.new_interaction_centers) > 1:
-            print('It seems like more than one interaction was added since the last prediction. This is not '
+            logger.info('It seems like more than one interaction was added since the last prediction. This is not '
                   'recommended and may cause unexpected behavior or inefficient predictions\n'
                   '!!!WE NO LONGER RUN ONE PREDICTION PER CENTER AND ONLY USE THE LAST ADDED INTERACTION AS CENTER!!!')
         prediction_center, zoom_out_factor = self.new_interaction_centers[-1], self.new_interaction_zoom_out_factors[-1]
         zoom_out_factor = min(4, zoom_out_factor)
 
         start_predict = time()
-        with torch.autocast(self.device.type, enabled=True) if self.device.type == 'cuda' else dummy_context():
+        with torch.autocast(self.device.type, enabled=True) if self.device.type in ['cuda', 'cpu'] else dummy_context():
             # make a prediction at zoom_out_factor, remember max_zoom_out_factor
             start_initial_pred = time()
             input_for_predict, scaled_patch_size, scaled_bbox = self._build_network_input(prediction_center, zoom_out_factor)
-            pred = self.network(input_for_predict[None])[0].argmax(0).detach()
+            start_model_predict = time()
+            pred = self.network(input_for_predict.contiguous()[None])[0].argmax(0).detach()
+            
             del input_for_predict
 
             # detect changes at border. If there are, we enter autozoom
@@ -392,13 +397,15 @@ class nnInteractiveInferenceSession():
             has_change = self._detect_change_at_border(pred, previous_prediction)
             del previous_prediction
 
-            print(f'Took {round(time() - start_initial_pred, 3)} s for initial prediction at zoom out factor {zoom_out_factor}')
+            current_time = time()
+            logger.info(f'Took {round(current_time - start_initial_pred, 3)} s for initial prediction at zoom out factor {zoom_out_factor}')
+            logger.info(f'Model inference time: {round(current_time - start_model_predict, 3)} s')
 
             # maybe do zoom out
             zoom_out_growth_factor = 1.5
             start_zoomout = time()
             while has_change and self.do_autozoom:
-                print(f'AutoZoom zoom out factor {zoom_out_factor}')
+                logger.info(f'AutoZoom zoom out factor {zoom_out_factor}')
                 # we allow a max zoom out of 4
                 if zoom_out_factor >= 4:
                     break
@@ -407,7 +414,7 @@ class nnInteractiveInferenceSession():
                     zoom_out_factor = min(4, zoom_out_factor)
 
                 input_for_predict, scaled_patch_size, scaled_bbox = self._build_network_input(prediction_center, zoom_out_factor)
-                pred = self.network(input_for_predict[None])[0].argmax(0).detach()
+                pred = self.network(input_for_predict.contiguous()[None])[0].argmax(0).detach()
                 del input_for_predict
 
                 # detect changes at border. If there are, we enter autozoom
@@ -422,9 +429,9 @@ class nnInteractiveInferenceSession():
                 has_change = self._detect_change_at_border(pred, previous_prediction_resized)
 
             if zoom_out_factor > 1:
-                print(f'Zoom out took {round(time() - start_zoomout, 3)} s, max zoom out factor {zoom_out_factor}')
+                logger.info(f'Zoom out took {round(time() - start_zoomout, 3)} s, max zoom out factor {zoom_out_factor}')
             else:
-                print('No zoom out necessary')
+                logger.info('No zoom out necessary')
 
             if zoom_out_factor == 1:
                 # simply place pred in self.interactions[0] and target buffer
@@ -432,7 +439,7 @@ class nnInteractiveInferenceSession():
                 bbox = [[i[0] + bbc[0], i[1] + bbc[0]] for i, bbc in
                         zip(scaled_bbox, self.preprocessed_props['bbox_used_for_cropping'])]
                 paste_tensor(self.target_buffer, pred.to(self.target_buffer.device) if isinstance(self.target_buffer, torch.Tensor) else pred.to('cpu'), bbox)
-                print('No refinement necessary')
+                logger.info('No refinement necessary')
             else:
                 # do refinement
 
@@ -441,8 +448,9 @@ class nnInteractiveInferenceSession():
                 # part of the refinement. Updating it could cause areas that are not refined to become coarse
                 prediction_with_coarse = self.interactions[0]
 
+                target_dtype = torch.float32 if self.device == torch.device('mps') else torch.float64
                 if not all([i == j for i, j in zip(pred.shape, scaled_patch_size)]):
-                    pred = (interpolate(pred[None, None].to(float), scaled_patch_size, mode='trilinear')[
+                    pred = (interpolate(pred[None, None].to(target_dtype), scaled_patch_size, mode='trilinear')[
                                 0, 0] >= 0.5).to(torch.uint8)
 
                 # compute the difference map
@@ -455,7 +463,7 @@ class nnInteractiveInferenceSession():
 
                 del prediction_with_coarse
 
-        print(f'Done. Total time {round(time() - start_predict, 3)}s')
+        logger.info(f'Done. Total time {round(time() - start_predict, 3)}s')
 
         self.new_interaction_centers = []
         self.new_interaction_zoom_out_factors = []
@@ -486,7 +494,8 @@ class nnInteractiveInferenceSession():
                 # dilate to preserve interactions after downsampling
                 for i in range(3, 7):
                     tmp[i:i+1] = iterative_3x3_same_padding_pool3d(tmp[None, i:i+1], max_pool_ks)[0]
-            crop_interactions_resampled_gpu = interpolate(tmp[None], self.configuration_manager.patch_size, mode='area')[0]
+            int_crop_mode = 'nearest' if self.device == torch.device('mps') else 'area'
+            crop_interactions_resampled_gpu = interpolate(tmp[None], self.configuration_manager.patch_size, mode=int_crop_mode)[0]
 
             del tmp
 
@@ -532,7 +541,7 @@ class nnInteractiveInferenceSession():
         empty_cache(self.device)
 
         if self.verbose:
-            print(f'Using {len(bboxes_ordered)} bounding boxes for refinement')
+            logger.info(f'Using {len(bboxes_ordered)} bounding boxes for refinement')
 
         preallocated_input = torch.zeros((8, *self.configuration_manager.patch_size), device=self.device,
                                          dtype=torch.float)
@@ -542,7 +551,7 @@ class nnInteractiveInferenceSession():
             crop_and_pad_into_buffer(preallocated_input[1], refinement_bbox, prediction_with_coarse)
             crop_and_pad_into_buffer(preallocated_input[2:], refinement_bbox, self.interactions[1:])
 
-            pred = self.network(preallocated_input[None])[0].argmax(0).detach()
+            pred = self.network(preallocated_input.contiguous()[None])[0].argmax(0).detach()
 
             paste_tensor(self.interactions[0], pred, refinement_bbox)
             # place into target buffer
@@ -554,7 +563,7 @@ class nnInteractiveInferenceSession():
         del preallocated_input
         empty_cache(self.device)
         end_refinement = time()
-        print(
+        logger.info(
             f'Took {round(end_refinement - start_refinement, 3)} s for refining the segmentation with {len(bboxes_ordered)} bounding boxes')
 
     def _detect_change_at_border(self,
@@ -569,7 +578,10 @@ class nnInteractiveInferenceSession():
                 break
             for idx in [0, pred.shape[dim] - 1]:
                 slice_prev = prev_pred.index_select(dim, torch.tensor(idx, device='cpu'))
-                slice_curr = pred.index_select(dim, torch.tensor(idx, device=self.device)).to('cpu')
+                try:
+                    slice_curr = pred.index_select(dim, torch.tensor([idx], device=self.device)).to('cpu')  # list needed on MPS?
+                except IndexError:
+                    breakpoint()
                 pixels_prev = torch.sum(slice_prev)
                 pixels_current = torch.sum(slice_curr)
                 pixels_diff = torch.sum(slice_prev != slice_curr)
@@ -578,13 +590,13 @@ class nnInteractiveInferenceSession():
                 if pixels_diff > abs_pxl_change_threshold:
                     has_change = True
                     if self.verbose:
-                        print(
+                        logger.info(
                             f'continue zooming because change at borders of {pixels_diff} > {abs_pxl_change_threshold}')
                     break
                 if pixels_diff > min_pxl_change_threshold and rel_change > rel_pxl_change_threshold:
                     has_change = True
                     if self.verbose:
-                        print(
+                        logger.info(
                             f'continue zooming because relative change of {rel_change} > {rel_pxl_change_threshold} and n_pixels {pixels_diff} > {min_pxl_change_threshold}')
                     break
                 del slice_prev, slice_curr, pixels_prev, pixels_current, pixels_diff
@@ -633,7 +645,7 @@ class nnInteractiveInferenceSession():
     def _add_patch_for_point_interaction(self, coordinates):
         self.new_interaction_zoom_out_factors.append(1)
         self.new_interaction_centers.append(coordinates)
-        print(f'Added new point interaction: center {self.new_interaction_zoom_out_factors[-1]}, scale {self.new_interaction_centers}')
+        logger.info(f'Added new point interaction: center {self.new_interaction_zoom_out_factors[-1]}, scale {self.new_interaction_centers}')
 
     def _add_patch_for_bbox_interaction(self, bbox):
         bbox_center = [round((i[0] + i[1]) / 2) for i in bbox]
@@ -642,7 +654,7 @@ class nnInteractiveInferenceSession():
         requested_size = [i + j // 3 for i, j in zip(bbox_size, self.configuration_manager.patch_size)]
         self.new_interaction_zoom_out_factors.append(max(1, max([i / j for i, j in zip(requested_size, self.configuration_manager.patch_size)])))
         self.new_interaction_centers.append(bbox_center)
-        print(f'Added new bbox interaction: center {self.new_interaction_zoom_out_factors[-1]}, scale {self.new_interaction_centers}')
+        logger.info(f'Added new bbox interaction: center {self.new_interaction_zoom_out_factors[-1]}, scale {self.new_interaction_centers}')
 
     def _add_patch_for_scribble_interaction(self, scribble_image):
         return self._generic_add_patch_from_image(scribble_image)
@@ -655,7 +667,7 @@ class nnInteractiveInferenceSession():
 
     def _generic_add_patch_from_image(self, image: torch.Tensor):
         if not torch.any(image):
-            print('Received empty image prompt. Cannot add patches for prediction')
+            logger.info('Received empty image prompt. Cannot add patches for prediction')
             return
         nonzero_indices = torch.nonzero(image, as_tuple=False)
         mn = torch.min(nonzero_indices, dim=0)[0]
@@ -666,7 +678,7 @@ class nnInteractiveInferenceSession():
         requested_size = [i + j // 3 for i, j in zip(roi_size, self.configuration_manager.patch_size)]
         self.new_interaction_zoom_out_factors.append(max(1, max([i / j for i, j in zip(requested_size, self.configuration_manager.patch_size)])))
         self.new_interaction_centers.append(roi_center)
-        print(f'Added new image interaction: scale {self.new_interaction_zoom_out_factors[-1]}, center {self.new_interaction_centers}')
+        logger.info(f'Added new image interaction: scale {self.new_interaction_zoom_out_factors[-1]}, center {self.new_interaction_centers}')
 
     def initialize_from_trained_model_folder(self, model_training_output_dir: str,
                                              use_fold: Union[int, str] = None,
@@ -723,9 +735,9 @@ class nnInteractiveInferenceSession():
         trainer_class = recursive_find_python_class(join(nnInteractive.__path__[0], "trainer"),
                                                     trainer_name, 'nnInteractive.trainer')
         if trainer_class is None:
-            print(f'Unable to locate trainer class {trainer_name} in nnInteractive.trainer. '
+            logger.info(f'Unable to locate trainer class {trainer_name} in nnInteractive.trainer. '
                                f'Please place it there (in any .py file)!')
-            print('Attempting to use default nnInteractiveTrainer_stub. If you encounter errors, this is where you need to look!')
+            logger.info('Attempting to use default nnInteractiveTrainer_stub. If you encounter errors, this is where you need to look!')
             trainer_class = nnInteractiveTrainer_stub
 
         network = trainer_class.build_network_architecture(
@@ -744,8 +756,13 @@ class nnInteractiveInferenceSession():
         self.dataset_json = dataset_json
         self.trainer_name = trainer_name
         self.label_manager = plans_manager.get_label_manager(dataset_json)
+
+        # if self.device == torch.device('mps'):
+            # we need to replace some ops
+
+
         if self.use_torch_compile and not isinstance(self.network, OptimizedModule):
-            print('Using torch.compile')
+            logger.info('Using torch.compile')
             self.network = torch.compile(self.network)
 
     def manual_initialization(self, network: nn.Module, plans_manager: PlansManager,
@@ -762,7 +779,7 @@ class nnInteractiveInferenceSession():
         self.label_manager = plans_manager.get_label_manager(dataset_json)
 
         if self.use_torch_compile and not isinstance(self.network, OptimizedModule):
-            print('Using torch.compile')
+            logger.info('Using torch.compile')
             self.network = torch.compile(self.network)
 
         if not self.use_torch_compile and isinstance(self.network, OptimizedModule):
